@@ -6,6 +6,7 @@ package spin_test
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,29 +14,69 @@ import (
 )
 
 func ExampleLock() {
-	var lk spin.Lock
-	lk.Lock()
-	// critical section
-	lk.Unlock()
-	fmt.Println("locked")
-	// Output: locked
+	var mu spin.Lock
+	var packets, bytes int
+
+	var wg sync.WaitGroup
+	for _, size := range []int{64, 128} {
+		wg.Go(func() {
+			mu.Lock()
+			packets++
+			bytes += size
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	fmt.Println(packets, bytes)
+	// Output: 2 192
 }
 
 func ExampleWait() {
-	var sw spin.Wait
+	var message string
 	var ready atomic.Bool
 	go func() {
-		time.Sleep(50 * time.Microsecond)
+		message = "ping"
 		ready.Store(true)
 	}()
+
+	// The load that observes true makes the message safe to read.
+	var wait spin.Wait
 	for !ready.Load() {
-		sw.Once()
+		wait.Once()
 	}
-	fmt.Println("ready")
-	// Output: ready
+	fmt.Println(message)
+	// Output: ping
+}
+
+func ExamplePause() {
+	var ready atomic.Bool
+	poll := func() bool {
+		// Check immediately and after at most four pauses.
+		for range 4 {
+			if ready.Load() {
+				return true
+			}
+			spin.Pause()
+		}
+		return ready.Load()
+	}
+
+	fmt.Println(poll())
+	ready.Store(true)
+	fmt.Println(poll())
+	// Output:
+	// false
+	// true
 }
 
 func ExampleYield() {
-	spin.Yield(10 * time.Millisecond)
-	fmt.Println("yielded")
+	// Allow one delayed retry. The producer stays idle in this example.
+	var ready atomic.Bool
+	ok := ready.Load()
+	if !ok {
+		spin.Yield(100 * time.Microsecond)
+		ok = ready.Load()
+	}
+	fmt.Println("ready", ok)
+	// Output: ready false
 }
