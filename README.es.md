@@ -11,7 +11,9 @@ Bloqueos de espera activa y esperas adaptativas para situaciones de contención 
 
 ## Descripción general
 
-`Lock` protege el estado compartido en secciones críticas muy breves. Una goroutine puede usar `Wait` para consultar una condición que espera que cambie pronto. Cuando hay contención, ambos empiezan con pausas breves y ceden la ejecución al planificador de Go con mayor frecuencia a medida que se prolonga la espera.
+Mientras una goroutine termina de escribir un mensaje, el consumidor puede tener que consultar varias veces un indicador compartido. `spin.Wait` regula la espera entre consultas. Empieza con pausas breves y cede la ejecución al planificador de Go con mayor frecuencia a medida que se acumulan los reintentos.
+
+Si limita el número de consultas, puede llamar a `Pause` entre una y otra. Para aplazar el siguiente intento, use `Yield`. Al actualizar datos compartidos, proteja la sección crítica con `Lock` y manténgala breve.
 
 ## Instalación
 
@@ -23,48 +25,82 @@ go get code.hybscloud.com/spin
 
 ## Uso
 
-Las goroutines que escriben comparten `mu` y ambos contadores. Basta una sección crítica breve para registrar un paquete de 64 bytes.
+En este ejemplo se entrega un solo mensaje. El productor escribe `"ping"` y luego establece el indicador de tipo `atomic.Bool` en `true`. El consumidor reutiliza el mismo `Wait` en cada intento y solo lee el mensaje cuando `ready.Load()` devuelve `true`.
+
+```go
+var message string
+var ready atomic.Bool
+go func() {
+	message = "ping"
+	ready.Store(true)
+}()
+
+var wait spin.Wait
+for !ready.Load() {
+	wait.Once()
+}
+fmt.Println(message)
+```
+
+Dos goroutines usan el mismo bloqueo para contabilizar un paquete de 64 bytes y otro de 128 bytes. Cuando termina `wg.Wait()`, los contadores indican 2 paquetes y 192 bytes.
 
 ```go
 var mu spin.Lock
 var packets, bytes int
 
-mu.Lock()
-packets++
-bytes += 64
-mu.Unlock()
-```
-
-Si se espera que haya trabajo disponible en breve, use el mismo `Wait` en todos los reintentos. La aplicación proporciona `workReady` para comprobar si ya se puede continuar.
-
-```go
-var wait spin.Wait
-for !workReady() {
-	wait.Once()
+var wg sync.WaitGroup
+for _, size := range []int{64, 128} {
+	wg.Go(func() {
+		mu.Lock()
+		packets++
+		bytes += size
+		mu.Unlock()
+	})
 }
-```
-
-En un bucle de sondeo breve con un número limitado de intentos, use `Pause` entre comprobaciones.
-
-```go
-spin.Pause()
-```
-
-Use `Yield` si puede esperar el intervalo configurado antes de volver a intentarlo.
-
-```go
-spin.Yield()
+wg.Wait()
+fmt.Println(packets, bytes)
 ```
 
 ## Lock y Wait
 
-- `Lock` no garantiza un orden de adquisición y su valor cero está desbloqueado. `Try()` intenta adquirir el bloqueo una sola vez y devuelve `true` si lo consigue. Para la exclusión mutua de uso general, utilice `sync.Mutex`.
-- Cada goroutine que espera usa su propio `Wait`, inicializado con el valor cero. `WillYield()` indica si la siguiente llamada a `Once()` invocará directamente `runtime.Gosched()`. `Reset()` restablece el intervalo de pausa inicial.
+- El valor cero de `Lock` corresponde a un bloqueo libre. No se garantiza la equidad entre goroutines. `Try()` intenta adquirir el bloqueo una sola vez. Si devuelve `true`, llame a `Unlock()` tras la actualización. Realice las llamadas bloqueantes fuera de la sección crítica. Para la exclusión mutua de uso general, use `sync.Mutex`.
+- Cada goroutine que sondea la condición usa su propio `Wait`, inicializado con el valor cero. `WillYield()` indica si la siguiente llamada a `Once()` invocará directamente `runtime.Gosched()`. `Reset()` restablece el patrón de espera inicial.
 
 ## Pause y Yield
 
-- En las arquitecturas con implementación en ensamblador, `Pause(n)` permite repetir `n` veces una instrucción de pausa del procesador dentro de un bucle de sondeo. Si se omite el argumento o se pasa un valor menor o igual que cero, se realizan 30 repeticiones. La duración depende del procesador.
-- Si `d` es positivo, `Yield(d)` suspende la goroutine durante `d`. En caso contrario, llama a `runtime.Gosched()`. `Yield()` usa la duración predeterminada, inicialmente de 250 µs. `SetYieldDuration(d)` permite cambiarla.
+El [sondeo limitado](examples_test.go) comprueba el indicador de inmediato y después de cada pausa, con un máximo de cuatro pausas. La primera llamada devuelve `false`. Una vez activado el indicador, la siguiente llamada devuelve `true` en la primera comprobación.
+
+```go
+var ready atomic.Bool
+poll := func() bool {
+	for range 4 {
+		if ready.Load() {
+			return true
+		}
+		spin.Pause()
+	}
+	return ready.Load()
+}
+
+fmt.Println(poll())
+ready.Store(true)
+fmt.Println(poll())
+```
+
+Para aplazar un reintento, pase una duración a `Yield`. En este ejemplo el indicador sigue desactivado, por lo que la segunda comprobación también devuelve `false`.
+
+```go
+var ready atomic.Bool
+ok := ready.Load()
+if !ok {
+	spin.Yield(100 * time.Microsecond)
+	ok = ready.Load()
+}
+fmt.Println("ready", ok)
+```
+
+- En las arquitecturas con implementación en ensamblador, `Pause(n)` repite `n` veces una instrucción de pausa del procesador. Si se omite el argumento o se pasa un valor menor o igual que cero, se realizan 30 repeticiones. La duración depende del procesador.
+- Si `d` es positivo, `Yield(d)` suspende la goroutine durante al menos `d`. En caso contrario, llama a `runtime.Gosched()`. `Yield()` usa la duración predeterminada, inicialmente de 250 µs. `SetYieldDuration(d)` cambia ese valor para todos los que llaman a `Yield()`.
 
 ## Plataformas compatibles
 

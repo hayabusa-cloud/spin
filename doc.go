@@ -4,12 +4,10 @@
 
 // Package spin provides synchronization primitives for short local waits.
 //
-// [Lock] is a non-fair lock for very short critical sections. [Lock.Lock]
-// waits for ownership and [Lock.Try] makes a single acquisition attempt.
+// When another goroutine will publish a result soon, use [Wait] between
+// checks of a synchronized condition. Each polling goroutine keeps its own
+// Wait. Use [Pause] for a bounded loop or [Yield] for a timed retry.
 //
-// [Wait] pauses briefly and yields to the Go scheduler more often as contention
-// persists. [Pause] issues processor hints on supported targets. [Yield] sleeps
-// for a positive duration or yields to the scheduler for a non-positive duration.
-//
-// Architectures: amd64, arm64, 386, arm, riscv64, ppc64le, s390x, loong64, wasm.
+// Use [Lock] to protect a very short update to shared state. Keep blocking
+// operations outside the critical section.
 package spin

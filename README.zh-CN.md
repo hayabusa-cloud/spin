@@ -11,7 +11,9 @@
 
 ## 概述
 
-`Lock` 在极短的临界区内保护共享状态。goroutine 可以用 `Wait` 轮询预计很快就会改变的条件。发生竞争时，两者起初只做短暂停顿，随着等待时间延长，会更频繁地将执行权交还给 Go 调度器。
+一个 goroutine 写入消息时，另一个 goroutine 可能要多次检查共享标志，才能确认消息已就绪。`spin.Wait` 会调整两次检查之间的等待方式。起初它只做短暂停顿，随着重试次数增加，会更频繁地将执行权交还给 Go 调度器。
+
+如果只打算检查有限次，可以在两次检查之间调用 `Pause`。若要推迟下一次尝试，则使用 `Yield`。更新共享状态时，可用 `Lock` 保护很短的临界区。
 
 ## 安装
 
@@ -23,48 +25,82 @@ go get code.hybscloud.com/spin
 
 ## 用法
 
-所有写入方共享 `mu` 和两个计数器。统计一个 64 字节的数据包只需要一个很短的临界区。
+这里的消息只传递一次。生产者写入 `"ping"` 后，将 `atomic.Bool` 标志设为 `true`。消费者在重试时复用同一个 `Wait`，只在 `ready.Load()` 返回 `true` 后读取消息。
+
+```go
+var message string
+var ready atomic.Bool
+go func() {
+	message = "ping"
+	ready.Store(true)
+}()
+
+var wait spin.Wait
+for !ready.Load() {
+	wait.Once()
+}
+fmt.Println(message)
+```
+
+两个 goroutine 共用一把锁，分别统计一个 64 字节的数据包和一个 128 字节的数据包。`wg.Wait()` 返回时，计数器显示共 2 个数据包、192 字节。
 
 ```go
 var mu spin.Lock
 var packets, bytes int
 
-mu.Lock()
-packets++
-bytes += 64
-mu.Unlock()
-```
-
-如果本地工作预计很快就绪，在重试时复用同一个 `Wait`。调用方提供 `workReady` 来检查是否就绪。
-
-```go
-var wait spin.Wait
-for !workReady() {
-	wait.Once()
+var wg sync.WaitGroup
+for _, size := range []int{64, 128} {
+	wg.Go(func() {
+		mu.Lock()
+		packets++
+		bytes += size
+		mu.Unlock()
+	})
 }
-```
-
-在重试次数有限的短轮询循环中，可在两次检查之间调用 `Pause`。
-
-```go
-spin.Pause()
-```
-
-如果下次重试前可以休眠一段时间，可调用 `Yield`，使用配置的休眠时长。
-
-```go
-spin.Yield()
+wg.Wait()
+fmt.Println(packets, bytes)
 ```
 
 ## Lock 与 Wait
 
-- `Lock` 是非公平锁，零值表示未加锁。`Try()` 尝试获取锁一次，成功时返回 `true`。通用互斥场景请使用 `sync.Mutex`。
-- 每个轮询的 goroutine 使用自己的零值 `Wait`。`WillYield()` 表示下一次 `Once()` 是否会直接调用 `runtime.Gosched()`。`Reset()` 恢复初始的暂停间隔。
+- `Lock` 的零值表示未加锁。`Lock` 不保证公平性。`Try()` 尝试获取锁一次。如果返回 `true`，更新后应调用 `Unlock()`。将阻塞操作放在临界区之外。通用互斥场景请使用 `sync.Mutex`。
+- 每个轮询的 goroutine 都使用自己的 `Wait`，从零值开始。`WillYield()` 表示下一次 `Once()` 是否会直接调用 `runtime.Gosched()`。`Reset()` 恢复初始的等待策略。
 
 ## Pause 与 Yield
 
-- 在采用汇编实现的平台上，可以在紧密的轮询循环中调用 `Pause(n)`，将处理器提示指令重复执行 `n` 次。省略参数或传入非正数时，默认重复 30 次。实际耗时取决于处理器。
-- `d` 为正时，`Yield(d)` 休眠 `d` 指定的时长，否则调用 `runtime.Gosched()`。`Yield()` 使用默认时长，初始值为 250 微秒，可通过 `SetYieldDuration(d)` 修改。
+[限定次数的轮询](examples_test.go)先立即检查一次，随后最多暂停四次，每次暂停后都重新检查。第一次调用返回 `false`。设置标志后，下一次调用在首次检查时就返回 `true`。
+
+```go
+var ready atomic.Bool
+poll := func() bool {
+	for range 4 {
+		if ready.Load() {
+			return true
+		}
+		spin.Pause()
+	}
+	return ready.Load()
+}
+
+fmt.Println(poll())
+ready.Store(true)
+fmt.Println(poll())
+```
+
+要推迟一次重试，可以向 `Yield` 传入等待时长。此例中标志始终未设置，因此第二次检查仍返回 `false`。
+
+```go
+var ready atomic.Bool
+ok := ready.Load()
+if !ok {
+	spin.Yield(100 * time.Microsecond)
+	ok = ready.Load()
+}
+fmt.Println("ready", ok)
+```
+
+- 在采用汇编实现的平台上，`Pause(n)` 将处理器提示指令重复执行 `n` 次。省略参数或传入非正数时，默认重复 30 次。实际耗时取决于处理器。
+- `d` 为正时，`Yield(d)` 至少休眠 `d` 指定的时长，否则调用 `runtime.Gosched()`。`Yield()` 使用默认时长，初始值为 250 微秒。`SetYieldDuration(d)` 会为所有调用方更改默认时长。
 
 ## 平台支持
 

@@ -7,12 +7,14 @@ package spin
 import "runtime"
 
 // Wait adapts to short local contention. The zero value is ready to use.
+// Keep one Wait per goroutine across retries of the same operation.
 type Wait struct {
 	counter, n uint32
 }
 
-// Once takes one wait step. It starts with [Pause] and calls [runtime.Gosched]
-// more often as the wait continues.
+// Once takes one wait step. Check the condition again when Once returns.
+// Once starts with [Pause] and calls [runtime.Gosched] directly more often
+// as the wait continues.
 func (s *Wait) Once() {
 	y := s.WillYield()
 	s.counter++

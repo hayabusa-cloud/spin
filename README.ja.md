@@ -11,7 +11,9 @@ Go で短時間の競合を扱うためのスピンロックと適応型スピ�
 
 ## 概要
 
-`Lock` はごく短いクリティカルセクションで共有状態を保護します。`Wait` は、間もなく変化すると見込まれる条件を goroutine が繰り返し確認するときに使います。競合が起きると、どちらも最初は短いポーズを挟み、待機が長引くにつれて Go のスケジューラに実行権を譲る頻度が上がります。
+ある goroutine がメッセージを書き終えるまでに、受け手は共有フラグを何度か確認することがあります。`spin.Wait` は、次の確認までの待ち方を調整します。最初は短いポーズを挟み、再試行を重ねるにつれて Go のスケジューラに実行権を譲る頻度を上げます。
+
+確認回数に上限を設ける場合は、確認の合間に `Pause` を呼びます。次の試行を遅らせるには `Yield` を使います。共有状態を更新するときは、短いクリティカルセクションを `Lock` で保護します。
 
 ## インストール
 
@@ -23,48 +25,82 @@ go get code.hybscloud.com/spin
 
 ## 使い方
 
-書き込み側の goroutine はすべて `mu` と 2 つのカウンターを共有します。64 バイトのパケットを 1 個数える処理は、短いクリティカルセクションに収まります。
+この例ではメッセージを一度だけ受け渡します。送り手は `"ping"` を書き込んでから `atomic.Bool` のフラグを `true` にします。受け手は再試行のたびに同じ `Wait` を使い、`ready.Load()` が `true` を返してからメッセージを読みます。
+
+```go
+var message string
+var ready atomic.Bool
+go func() {
+	message = "ping"
+	ready.Store(true)
+}()
+
+var wait spin.Wait
+for !ready.Load() {
+	wait.Once()
+}
+fmt.Println(message)
+```
+
+2 つの goroutine が同じロックを使い、64 バイトと 128 バイトのパケットをそれぞれ 1 個ずつ集計します。`wg.Wait()` から戻ると、カウンターの値は 2 パケット、合計 192 バイトです。
 
 ```go
 var mu spin.Lock
 var packets, bytes int
 
-mu.Lock()
-packets++
-bytes += 64
-mu.Unlock()
-```
-
-処理の準備がすぐに整う見込みなら、再試行のたびに同じ `Wait` を使います。準備ができたかどうかを調べる `workReady` は呼び出し元が用意します。
-
-```go
-var wait spin.Wait
-for !workReady() {
-	wait.Once()
+var wg sync.WaitGroup
+for _, size := range []int{64, 128} {
+	wg.Go(func() {
+		mu.Lock()
+		packets++
+		bytes += size
+		mu.Unlock()
+	})
 }
-```
-
-回数を決めて短くポーリングする場合は、次の確認の前に `Pause` を呼びます。
-
-```go
-spin.Pause()
-```
-
-次の再試行まで設定された時間だけスリープできる場合は、`Yield` を使います。
-
-```go
-spin.Yield()
+wg.Wait()
+fmt.Println(packets, bytes)
 ```
 
 ## Lock と Wait
 
-- `Lock` は取得順を保証せず、ゼロ値は未ロック状態です。`Try()` はロックの取得を一度だけ試み、成功すると `true` を返します。汎用の排他制御には `sync.Mutex` を使います。
-- ポーリングする goroutine ごとに、ゼロ値の `Wait` を用意します。`WillYield()` は、次の `Once()` が `runtime.Gosched()` を直接呼ぶかどうかを返します。`Reset()` を呼ぶと、ポーズの間隔が初期値に戻ります。
+- `Lock` のゼロ値は未ロック状態で、取得順の公平性は保証されません。`Try()` はロックの取得を一度だけ試みます。`true` が返ったら、更新後に `Unlock()` を呼びます。ブロックする処理はクリティカルセクションの外で行います。汎用の排他制御には `sync.Mutex` を使います。
+- ポーリングする goroutine ごとに、ゼロ値の `Wait` を用意します。`WillYield()` は、次の `Once()` が `runtime.Gosched()` を直接呼ぶかどうかを返します。`Reset()` で最初の待機パターンに戻ります。
 
 ## Pause と Yield
 
-- アセンブリ実装を持つアーキテクチャでは、ポーリングループの中で `Pause(n)` を呼ぶと、プロセッサへのヒント命令を `n` 回繰り返します。引数を省略するか 0 以下の値を指定すると、繰り返し回数は 30 回になります。所要時間はプロセッサによって異なります。
-- `d` が正なら `Yield(d)` は `d` の間スリープし、それ以外では `runtime.Gosched()` を呼びます。`Yield()` が使うデフォルトの待機時間は初期状態で 250 マイクロ秒で、`SetYieldDuration(d)` で変更できます。
+[回数を制限したポーリング](examples_test.go)では、まずフラグを確認し、その後は最大 4 回までポーズを挟んで、その都度確認します。最初の呼び出しは `false` を返します。フラグを立てると、次の呼び出しでは最初の確認で `true` が返ります。
+
+```go
+var ready atomic.Bool
+poll := func() bool {
+	for range 4 {
+		if ready.Load() {
+			return true
+		}
+		spin.Pause()
+	}
+	return ready.Load()
+}
+
+fmt.Println(poll())
+ready.Store(true)
+fmt.Println(poll())
+```
+
+次の再試行を遅らせるには、`Yield` に待ち時間を渡します。この例ではフラグが立たないため、2 回目の確認でも `false` が返ります。
+
+```go
+var ready atomic.Bool
+ok := ready.Load()
+if !ok {
+	spin.Yield(100 * time.Microsecond)
+	ok = ready.Load()
+}
+fmt.Println("ready", ok)
+```
+
+- アセンブリ実装がある環境では、`Pause(n)` はプロセッサのヒント命令を `n` 回繰り返します。引数を省略するか 0 以下の値を指定すると、繰り返し回数は 30 回になります。所要時間はプロセッサによって異なります。
+- `d` が正なら `Yield(d)` は少なくとも `d` の間スリープし、それ以外では `runtime.Gosched()` を呼びます。`Yield()` が使うデフォルトの待ち時間は、初期状態で 250 マイクロ秒です。`SetYieldDuration(d)` で変更すると、すべての呼び出し元に反映されます。
 
 ## 対応プラットフォーム
 

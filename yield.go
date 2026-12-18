@@ -14,16 +14,11 @@ var (
 	yieldMu       Lock // protects yieldDuration
 )
 
-// Yield cooperatively yields execution to reduce CPU burn in tight loops.
+// Yield sleeps for at least the given duration if it is positive.
+// For a non-positive duration it calls [runtime.Gosched] without sleeping.
 //
-// By default, Yield sleeps for a small duration (configured by SetYieldDuration)
-// to give other goroutines and the OS scheduler a chance to run.
-//
-// If an explicit duration is provided, it overrides the default for this call.
-// A non-positive duration disables sleeping and falls back to runtime.Gosched()
-// (a purely cooperative yield without a timer sleep).
-//
-// For automatic adaptive backoff in tight loops, use Wait instead.
+// With no argument, Yield uses the default set by [SetYieldDuration],
+// initially 250 microseconds. An explicit duration applies only to this call.
 func Yield(duration ...time.Duration) {
 	yieldMu.Lock()
 	d := yieldDuration
@@ -38,9 +33,9 @@ func Yield(duration ...time.Duration) {
 	runtime.Gosched()
 }
 
-// SetYieldDuration sets the base duration unit for Yield().
-// Safe for concurrent use.
-// Recommended: 50-250 microseconds for real-time systems, 1-4 ms for general workloads.
+// SetYieldDuration changes the package-wide default for [Yield].
+// A non-positive duration selects [runtime.Gosched]. SetYieldDuration is
+// safe for concurrent use.
 func SetYieldDuration(d time.Duration) {
 	if d < 0 {
 		d = 0
